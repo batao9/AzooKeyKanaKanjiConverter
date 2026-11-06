@@ -5,6 +5,11 @@ enum ZenzPromptBuilder {
     private static let inputTag = "\u{EE00}"
     private static let outputTag = "\u{EE01}"
     private static let contextTag = "\u{EE02}"
+    private static let rightContextTag = "\u{EE07}"
+
+    private static func rightContext(_ mode: ConvertRequestOptions.ZenzaiV3DependentMode) -> String {
+        String((mode.rightSideContext ?? "").prefix(max(0, mode.maxRightSideContextLength ?? 40)))
+    }
 
     private static func trimmedContext(_ context: String, maxLength: Int?) -> String {
         guard !context.isEmpty else {
@@ -52,11 +57,10 @@ enum ZenzPromptBuilder {
         let conditions = self.v3Conditions(mode)
         let trimmedLeftContext = self.trimmedContext(leftSideContext, maxLength: mode.maxLeftSideContextLength)
         let input = composingText.toKatakana()
-        if trimmedLeftContext.isEmpty {
-            return conditions.joined(separator: "") + inputTag + input
-        } else {
-            return conditions.joined(separator: "") + contextTag + trimmedLeftContext + inputTag + input
-        }
+        let right = self.rightContext(mode)
+        return conditions.joined(separator: "")
+            + (trimmedLeftContext.isEmpty ? "" : contextTag + trimmedLeftContext)
+            + (right.isEmpty ? "" : rightContextTag + right) + inputTag + input
     }
 
     static func typoCorrectionPromptPrefix(leftSideContext: String) -> String {
@@ -99,12 +103,11 @@ enum ZenzPromptBuilder {
             } else {
                 return inputTag + input + outputTag
             }
-        case .v3:
-            if !leftSideContext.isEmpty {
-                return conditions.joined(separator: "") + contextTag + leftSideContext + inputTag + input + outputTag
-            } else {
-                return conditions.joined(separator: "") + inputTag + input + outputTag
-            }
+        case .v3(let mode):
+            let right = self.rightContext(mode)
+            return conditions.joined(separator: "")
+                + (leftSideContext.isEmpty ? "" : contextTag + leftSideContext)
+                + (right.isEmpty ? "" : rightContextTag + right) + inputTag + input + outputTag
         }
     }
 }

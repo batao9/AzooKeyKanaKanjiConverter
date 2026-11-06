@@ -19,6 +19,7 @@ public final class KanaKanjiConverter {
         var lattice: Lattice = .init()
         var completedData: Candidate?
         var zenzaiCache: Kana2Kanji.ZenzaiCache?
+        var zenzaiCacheMode: ConvertRequestOptions.ZenzaiMode?
         var zenzaiTypoCache: ZenzaiTypoGenerationCache = .init()
         var ngramCache: NGramCache = .init()
         var predictiveInputCache: PredictiveInputCacheEntry?
@@ -1034,7 +1035,10 @@ public final class KanaKanjiConverter {
             let (result, nodes, cache) = self.converter.all_zenzai(
                 inputData,
                 zenz: model,
-                zenzaiCache: self.currentSessionState.zenzaiCache,
+                // A constraint accepted under another prompt (including only a
+                // right-context change) must not pin the old candidate prefix.
+                zenzaiCache: self.currentSessionState.zenzaiCacheMode == zenzaiMode
+                    ? self.currentSessionState.zenzaiCache : nil,
                 inferenceLimit: zenzaiMode.inferenceLimit,
                 requestRichCandidates: zenzaiMode.requestRichCandidates,
                 personalizationMode: self.getZenzaiPersonalization(mode: zenzaiMode.personalizationMode),
@@ -1044,6 +1048,7 @@ public final class KanaKanjiConverter {
             self.updateCurrentSessionState {
                 $0.previousInputData = inputData
                 $0.zenzaiCache = cache
+                $0.zenzaiCacheMode = zenzaiMode
             }
             return (result, nodes)
         }

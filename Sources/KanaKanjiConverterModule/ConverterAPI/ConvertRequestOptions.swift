@@ -177,7 +177,9 @@ public struct ConvertRequestOptions: Sendable {
             style: String? = nil,
             preference: String? = nil,
             leftSideContext: String? = nil,
-            maxLeftSideContextLength: Int? = nil
+            maxLeftSideContextLength: Int? = nil,
+            rightSideContext: String? = nil,
+            maxRightSideContextLength: Int? = nil
         ) {
             self.profile = profile
             self.topic = topic
@@ -185,6 +187,8 @@ public struct ConvertRequestOptions: Sendable {
             self.preference = preference
             self.leftSideContext = leftSideContext
             self.maxLeftSideContextLength = maxLeftSideContextLength
+            self.rightSideContext = rightSideContext
+            self.maxRightSideContextLength = maxRightSideContextLength
         }
 
         /// プロフィールコンテクストを設定した場合、プロフィールを反映したプロンプトが自動的に付与されます。プロフィールは10〜20文字程度の長さにとどめることを推奨します。
@@ -199,6 +203,10 @@ public struct ConvertRequestOptions: Sendable {
         public var leftSideContext: String?
         /// 文脈の最大長を制約します
         public var maxLeftSideContextLength: Int?
+        /// 確定済みの右文脈。Zenz v3.2以降で使用します。
+        public var rightSideContext: String?
+        /// 右文脈の先頭から使用する最大文字数（既定40文字）。
+        public var maxRightSideContextLength: Int?
     }
 
     public enum ZenzaiVersionDependentMode: Sendable, Equatable, Hashable {

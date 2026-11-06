@@ -463,7 +463,9 @@ package struct AncoSession {
                 style: mode.style,
                 preference: mode.preference,
                 leftSideContext: leftSideContext,
-                maxLeftSideContextLength: mode.maxLeftSideContextLength
+                maxLeftSideContextLength: mode.maxLeftSideContextLength,
+                rightSideContext: mode.rightSideContext,
+                maxRightSideContextLength: mode.maxRightSideContextLength
             ))
         }
         return options
@@ -520,7 +522,9 @@ package struct AncoSession {
                     style: mode.style,
                     preference: mode.preference,
                     leftSideContext: mode.leftSideContext,
-                    maxLeftSideContextLength: mode.maxLeftSideContextLength
+                    maxLeftSideContextLength: mode.maxLeftSideContextLength,
+                    rightSideContext: mode.rightSideContext,
+                    maxRightSideContextLength: mode.maxRightSideContextLength
                 ))
             }
 
@@ -535,7 +539,9 @@ package struct AncoSession {
                     style: mode.style,
                     preference: mode.preference,
                     leftSideContext: mode.leftSideContext,
-                    maxLeftSideContextLength: mode.maxLeftSideContextLength
+                    maxLeftSideContextLength: mode.maxLeftSideContextLength,
+                    rightSideContext: mode.rightSideContext,
+                    maxRightSideContextLength: mode.maxRightSideContextLength
                 ))
             }
 
