@@ -20,6 +20,112 @@ enum CandidateEvaluationResult: Sendable, Equatable, Hashable {
 }
 
 struct ZenzCandidateEvaluator {
+    struct TokenAndLogprob: Comparable, Equatable, Sendable {
+        static func < (lhs: TokenAndLogprob, rhs: TokenAndLogprob) -> Bool {
+            lhs.logprob < rhs.logprob
+        }
+        var token: llama_token
+        var logprob: Float
+    }
+
+    struct TopLogitSelection: Equatable, Sendable {
+        var maxToken: llama_token
+        var maxScore: Float
+        var runnerUps: [TokenAndLogprob]
+    }
+
+    /// Selects the highest-logit token (and up to 2 runner-ups when `includeRunnerUps` is true)
+    /// directly from raw logits without computing full-vocabulary `expf` / `logsumexp`.
+    static func selectTopRawLogits(
+        logits: UnsafePointer<Float>,
+        startIndex: Int,
+        count: Int,
+        includeRunnerUps: Bool
+    ) -> TopLogitSelection? {
+        guard count > 0 else {
+            return nil
+        }
+        let endIndex = startIndex + count
+        if !includeRunnerUps {
+            var maxIndex = -1
+            var maxValue = -Float.infinity
+            for index in startIndex ..< endIndex {
+                let value = logits[index]
+                if value.isNaN {
+                    continue
+                }
+                if maxIndex < 0 || value > maxValue {
+                    maxValue = value
+                    maxIndex = index
+                }
+            }
+            guard maxIndex >= 0 else {
+                return nil
+            }
+            return TopLogitSelection(
+                maxToken: llama_token(maxIndex - startIndex),
+                maxScore: maxValue,
+                runnerUps: []
+            )
+        }
+
+        var top0Token: llama_token = 0
+        var top0Value: Float = -Float.infinity
+        var top1Token: llama_token = 0
+        var top1Value: Float = -Float.infinity
+        var top2Token: llama_token = 0
+        var top2Value: Float = -Float.infinity
+        var foundCount = 0
+
+        for index in startIndex ..< endIndex {
+            let value = logits[index]
+            if value.isNaN {
+                continue
+            }
+            if foundCount >= 3 && !(value > top2Value) {
+                continue
+            }
+            let token = llama_token(index - startIndex)
+            if foundCount == 0 || value > top0Value {
+                top2Token = top1Token
+                top2Value = top1Value
+                top1Token = top0Token
+                top1Value = top0Value
+                top0Token = token
+                top0Value = value
+            } else if foundCount == 1 || value > top1Value {
+                top2Token = top1Token
+                top2Value = top1Value
+                top1Token = token
+                top1Value = value
+            } else {
+                top2Token = token
+                top2Value = value
+            }
+            if foundCount < 3 {
+                foundCount += 1
+            }
+        }
+
+        guard foundCount > 0 else {
+            return nil
+        }
+
+        var runnerUps: [TokenAndLogprob] = []
+        runnerUps.reserveCapacity(2)
+        if foundCount >= 2 {
+            runnerUps.append(TokenAndLogprob(token: top1Token, logprob: top1Value))
+        }
+        if foundCount >= 3 {
+            runnerUps.append(TokenAndLogprob(token: top2Token, logprob: top2Value))
+        }
+        return TopLogitSelection(
+            maxToken: top0Token,
+            maxScore: top0Value,
+            runnerUps: runnerUps
+        )
+    }
+
     static func evaluate(
         context: ZenzContext,
         input: String,
@@ -70,8 +176,13 @@ struct ZenzCandidateEvaluator {
             return .error
         }
         let n_vocab = Int(context.vocabSize)
-        let isLearnedToken: [(isLearned: Bool, priority: Float)] = Array(repeating: (false, 0), count: promptTokens.count) + candidate.data.flatMap {
-            Array(repeating: ($0.metadata.contains(.isLearned), logf(self.learningPriority(data: $0))), count: context.encode($0.word, addBOS: false).count)
+        let hasLearnedData = candidate.data.contains { $0.metadata.contains(.isLearned) }
+        let isLearnedToken: [(isLearned: Bool, priority: Float)] = if hasLearnedData {
+            Array(repeating: (false, 0), count: promptTokens.count) + candidate.data.flatMap {
+                Array(repeating: ($0.metadata.contains(.isLearned), logf(self.learningPriority(data: $0))), count: context.encode($0.word, addBOS: false).count)
+            }
+        } else {
+            []
         }
 
         var score: Float = 0
@@ -86,26 +197,24 @@ struct ZenzCandidateEvaluator {
             var probabilityRatioToMaxProb: Float
         }
 
-        struct TokenAndLogprob: Comparable {
-            static func < (lhs: TokenAndLogprob, rhs: TokenAndLogprob) -> Bool {
-                lhs.logprob < rhs.logprob
-            }
-            var token: llama_token
-            var logprob: Float
-        }
-
+        let usePersonalization = if let (mode, _, _) = personalizationMode, mode.alpha > 0 { true } else { false }
         var altTokens = FixedSizeHeap<AlternativeHighProbToken>(size: requestRichCandidates ? 5 : 0)
         for (i, tokenID) in tokens.indexed().dropFirst(startOffset + 1) {
-            var sumexp: Float = 0
             let startIndex = (i - 1 - startOffset) * Int(n_vocab)
             let endIndex = (i - startOffset) * Int(n_vocab)
-            var tokenHeap = FixedSizeHeap<TokenAndLogprob>(size: requestRichCandidates ? 3 : 1)
-            for index in startIndex ..< endIndex {
-                sumexp += expf(logits[index])
-            }
-            let logsumexp = logf(sumexp)
+            let maxToken: llama_token
+            let maxScore: Float
+            let runnerUps: [TokenAndLogprob]
+            let logsumexp: Float
 
-            if let (mode, baseLM, personalLM) = personalizationMode, mode.alpha > 0 {
+            if usePersonalization, let (mode, baseLM, personalLM) = personalizationMode {
+                var sumexp: Float = 0
+                for index in startIndex ..< endIndex {
+                    sumexp += expf(logits[index])
+                }
+                logsumexp = logf(sumexp)
+
+                var tokenHeap = FixedSizeHeap<TokenAndLogprob>(size: requestRichCandidates ? 3 : 1)
                 let prefix = tokens[..<i].dropFirst(promptTokens.count).map(Int.init)
                 let baseProb: [Float]
                 let personalProb: [Float]
@@ -121,19 +230,39 @@ struct ZenzCandidateEvaluator {
                     let personalizedLogp = logp + mode.alpha * (lpp - lpb)
                     tokenHeap.insertIfPossible(TokenAndLogprob(token: llama_token(vocabIndex), logprob: personalizedLogp))
                 }
-            } else {
-                for index in startIndex ..< endIndex {
-                    let logp = logits[index] - logsumexp
-                    tokenHeap.insertIfPossible(TokenAndLogprob(token: llama_token(index - startIndex), logprob: logp))
+                guard let maxItem = tokenHeap.max else {
+                    debug("Max Item could not be found for unknown reason")
+                    return .error
                 }
+                maxToken = maxItem.token
+                maxScore = maxItem.logprob
+                if requestRichCandidates {
+                    tokenHeap.removeMax()
+                    runnerUps = tokenHeap.unordered
+                } else {
+                    runnerUps = []
+                }
+                score += maxScore
+            } else {
+                // Without personalization, logsumexp cancels out of argmax, learned-token
+                // margin comparisons, and probabilityRatio = exp(logit_j - maxLogit).
+                logsumexp = 0
+                guard let selection = Self.selectTopRawLogits(
+                    logits: logits,
+                    startIndex: startIndex,
+                    count: n_vocab,
+                    includeRunnerUps: requestRichCandidates
+                ) else {
+                    debug("Max Item could not be found for unknown reason")
+                    return .error
+                }
+                maxToken = selection.maxToken
+                maxScore = selection.maxScore
+                runnerUps = selection.runnerUps
             }
 
-            guard let maxItem = tokenHeap.max else {
-                debug("Max Item could not be found for unknown reason")
-                return .error
-            }
-            if maxItem.token != tokenID {
-                if maxItem.token == context.eosToken {
+            if maxToken != tokenID {
+                if maxToken == context.eosToken {
                     let cchars: [CChar] = tokens[..<i].reduce(into: []) {
                         $0.append(contentsOf: context.tokenToPiece(token: $1))
                     }
@@ -142,32 +271,33 @@ struct ZenzCandidateEvaluator {
                     let wholeResult = String(string.dropFirst(normalizedPrompt.count))
                     return .wholeResult(wholeResult)
                 } else {
-                    let actualLogp = logits[startIndex + Int(tokenID)] - logsumexp
-                    let preferLearnedToken = isLearnedToken[i].isLearned && actualLogp + isLearnedToken[i].priority > maxItem.logprob
+                    let actualScore = logits[startIndex + Int(tokenID)] - logsumexp
+                    let preferLearnedToken = hasLearnedData
+                        && i < isLearnedToken.count
+                        && isLearnedToken[i].isLearned
+                        && actualScore + isLearnedToken[i].priority > maxScore
                     if !preferLearnedToken {
                         let cchars = tokens[..<i].reduce(into: []) {
                             $0.append(contentsOf: context.tokenToPiece(token: $1))
-                        } + context.tokenToPiece(token: maxItem.token)
+                        } + context.tokenToPiece(token: maxToken)
                         return .fixRequired(prefixConstraint: cchars.dropFirst(normalizedPrompt.utf8.count).map(UInt8.init))
                     }
                 }
-            } else if !tokenHeap.isEmpty {
-                tokenHeap.removeMax()
+            } else if !runnerUps.isEmpty {
                 let prefix = tokens[..<i].reduce(into: []) {
                     $0.append(contentsOf: context.tokenToPiece(token: $1))
                 }.dropFirst(normalizedPrompt.utf8.count)
 
-                for item in tokenHeap.unordered {
+                for item in runnerUps {
                     altTokens.insertIfPossible(
                         AlternativeHighProbToken(
                             token: item.token,
                             constraint: prefix.map(UInt8.init) + context.tokenToPiece(token: item.token).map(UInt8.init),
-                            probabilityRatioToMaxProb: expf(item.logprob - maxItem.logprob)
+                            probabilityRatioToMaxProb: expf(item.logprob - maxScore)
                         )
                     )
                 }
             }
-            score += maxItem.logprob
         }
         return .pass(
             score: score,

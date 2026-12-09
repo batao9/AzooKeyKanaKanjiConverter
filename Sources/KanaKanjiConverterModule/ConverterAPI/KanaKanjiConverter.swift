@@ -777,16 +777,26 @@ public final class KanaKanjiConverter {
     ///   重複のない変換候補。
     /// - Note:
     ///   現在の実装は非常に複雑な方法で候補の順序を決定している。
-    private func processResult(inputData: ComposingText, result: (result: LatticeNode, lattice: Lattice), options: ConvertRequestOptions) -> ConversionResult {
-        self.updateCurrentSessionState {
-            $0.previousInputData = inputData
-            $0.lattice = result.lattice
+    private func processResult(
+        inputData: ComposingText,
+        result: (result: LatticeNode, lattice: Lattice),
+        options: ConvertRequestOptions,
+        includeWordCandidates: Bool = true,
+        updateSessionState: Bool = true
+    ) -> ConversionResult {
+        if updateSessionState {
+            self.updateCurrentSessionState {
+                $0.previousInputData = inputData
+                $0.lattice = result.lattice
+            }
         }
         let inputStyle = inputData.input.last?.inputStyle ?? .direct
         // 比較的大きい配列（〜1000、2000程度の候補が含まれることがある）
         let clauseResult = result.result.getCandidateData()
         if clauseResult.isEmpty {
-            self.invalidateStablePredictionCandidateCache()
+            if updateSessionState {
+                self.invalidateStablePredictionCandidateCache()
+            }
             let candidates = self.getUniqueCandidate(self.getAdditionalCandidate(inputData, options: options))
             return ConversionResult(mainResults: candidates, predictionResults: [], englishPredictionResults: [], firstClauseResults: candidates)   // アーリーリターン
         }
@@ -825,7 +835,9 @@ public final class KanaKanjiConverter {
         }()
 
         if case .完全一致 = options.requestQuery {
-            self.invalidateStablePredictionCandidateCache()
+            if updateSessionState {
+                self.invalidateStablePredictionCandidateCache()
+            }
             let merged = self.getUniqueCandidate(wholeSentenceUniqueCandidates.chained(userShortcutsCandidates))
             if options.zenzaiMode.enabled {
                 return ConversionResult(mainResults: consume merged, predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
@@ -875,7 +887,9 @@ public final class KanaKanjiConverter {
                     bestThreePredictionCandidates = []
                 }
             } else {
-                self.invalidateStablePredictionCandidateCache()
+                if updateSessionState {
+                    self.invalidateStablePredictionCandidateCache()
+                }
                 bestThreePredictionCandidates = []
             }
             // 英単語の予測変換。appleのapiを使うため、処理が異なる。
@@ -949,7 +963,7 @@ public final class KanaKanjiConverter {
         }
         // 文字列の長さごとに並べ、かつその中で評価の高いものから順に並べる。
         let wordCandidates: [Candidate]
-        do {
+        if includeWordCandidates {
             // 最初の辞書データ
             let dicCandidates: [Candidate] = result.lattice[index: .bothIndex(inputIndex: 0, surfaceIndex: 0)]
                 .map {
@@ -978,9 +992,13 @@ public final class KanaKanjiConverter {
             // 途中でwise_candidatesを挟む
             candidates.insert(contentsOf: consume wiseCandidates, at: min(5, candidates.endIndex))
             wordCandidates = consume candidates
+        } else {
+            wordCandidates = []
         }
 
-        self.updateStablePredictionCandidateCache(inputData: inputData, inputStyle: inputStyle, candidates: predictionResults)
+        if updateSessionState {
+            self.updateStablePredictionCandidateCache(inputData: inputData, inputStyle: inputStyle, candidates: predictionResults)
+        }
 
         var result = consume fullCandidates
         // 3番目までに最低でも1つ、（誤り訂正ではなく）入力に完全一致する候補が入るようにする
@@ -1085,6 +1103,10 @@ public final class KanaKanjiConverter {
             self.updateCurrentSessionState {
                 $0.previousInputData = inputData
                 $0.completedData = nil
+                // `kana2lattice_afterComplete` shifts `LatticeNode.range` in place, so any
+                // cached Zenzai lattice sharing those node references must be invalidated.
+                $0.zenzaiCache = nil
+                $0.zenzaiCacheMode = nil
             }
             return result
         }
@@ -1105,6 +1127,8 @@ public final class KanaKanjiConverter {
         )
         self.updateCurrentSessionState {
             $0.previousInputData = inputData
+            $0.zenzaiCache = nil
+            $0.zenzaiCacheMode = nil
         }
 
         return result
@@ -1125,17 +1149,7 @@ public final class KanaKanjiConverter {
         converter.mergeCandidates(left, right)
     }
 
-    /// 外部から呼ばれる変換候補を要求する関数。
-    /// - Parameters:
-    ///   - inputData: 変換対象のInputData。
-    ///   - options: リクエストにかかるパラメータ。
-    /// - Returns: `ConversionResult`
-    public func requestCandidates(_ inputData: ComposingText, options: ConvertRequestOptions) -> ConversionResult {
-        debug("requestCandidates 入力は", inputData)
-        // 変換対象が無の場合
-        if inputData.convertTarget.isEmpty {
-            return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
-        }
+    private func prepareRequestSession(_ inputData: ComposingText, options: ConvertRequestOptions) -> Bool {
         if options.shouldResetMemory {
             self.resetMemory()
         }
@@ -1153,13 +1167,138 @@ public final class KanaKanjiConverter {
             enabled: options.experimentalKeyboardTypoCorrection,
             maxSpanLength: self.converter.dicdataStore.maxlength
         )
-        let needTypoCorrection = self.isClassicTypoCorrectionEnabled(options)
+        return self.isClassicTypoCorrectionEnabled(options)
+    }
+
+    func buildNormalNBestSupplement(
+        for inputData: ComposingText,
+        reusing lattice: Lattice,
+        options: ConvertRequestOptions,
+        needTypoCorrection: Bool
+    ) -> ConversionResult {
+        var normalOptions = options
+        normalOptions.zenzaiMode = .off
+        normalOptions.requireJapanesePrediction = .disabled
+        normalOptions.requireEnglishPrediction = .disabled
+
+        let supplementLatticeResult: (result: LatticeNode, lattice: Lattice)
+        if needTypoCorrection {
+            supplementLatticeResult = self.converter.kana2lattice_all(
+                inputData,
+                N_best: normalOptions.N_best,
+                needTypoCorrection: true,
+                preprocessedLattice: nil,
+                dicdataStoreState: self.dicdataStoreState
+            )
+            // Keep the classic-typo-enabled unconstrained lattice in session state so a subsequent
+            // non-Zenzai `kana2lattice_no_change` call does not reuse Zenzai's prefix-constrained lattice.
+            self.updateCurrentSessionState {
+                $0.lattice = supplementLatticeResult.lattice
+            }
+        } else {
+            lattice.resetNodeStates()
+            supplementLatticeResult = self.converter.kana2lattice_all(
+                inputData,
+                N_best: normalOptions.N_best,
+                needTypoCorrection: false,
+                preprocessedLattice: lattice,
+                dicdataStoreState: self.dicdataStoreState
+            )
+        }
+        return self.processResult(
+            inputData: inputData,
+            result: supplementLatticeResult,
+            options: normalOptions,
+            includeWordCandidates: true,
+            updateSessionState: false
+        )
+    }
+
+    /// 外部から呼ばれる変換候補を要求する関数。
+    /// - Parameters:
+    ///   - inputData: 変換対象のInputData。
+    ///   - options: リクエストにかかるパラメータ。
+    /// - Returns: `ConversionResult`
+    public func requestCandidates(_ inputData: ComposingText, options: ConvertRequestOptions) -> ConversionResult {
+        debug("requestCandidates 入力は", inputData)
+        // 変換対象が無の場合
+        if inputData.convertTarget.isEmpty {
+            return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
+        }
+        let needTypoCorrection = self.prepareRequestSession(inputData, options: options)
 
         guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode, needTypoCorrection: needTypoCorrection) else {
             return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
         }
 
         return self.processResult(inputData: inputData, result: result, options: options)
+    }
+
+    /// Zenzai 変換と同一ラティスを再利用した通常 N-best 補完候補を同時に生成します。
+    /// - Note:
+    ///   - Zenzai が実行され `normalNBestSupplement` が非 `nil` となる場合、重複生成を避けるため
+    ///     `primary.mainResults` は `wordCandidates`（辞書単単語・付加候補・特殊候補）を省略し、
+    ///     それらは `normalNBestSupplement.mainResults` に含まれます。呼び出し側で両者をマージして利用してください。
+    ///   - `options.zenzaiMode` が無効、または Zenzai モデルが利用できない場合は通常変換のみを実行し、
+    ///     `primary` に全候補（`wordCandidates` を含む）を返して `normalNBestSupplement` は `nil` とします。
+    public func requestCandidatesWithNormalNBestSupplement(
+        _ inputData: ComposingText,
+        options: ConvertRequestOptions
+    ) -> HybridConversionResult {
+        debug("requestCandidatesWithNormalNBestSupplement 入力は", inputData)
+        if inputData.convertTarget.isEmpty {
+            let empty = ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
+            return HybridConversionResult(primary: empty, normalNBestSupplement: nil)
+        }
+        let needTypoCorrection = self.prepareRequestSession(inputData, options: options)
+
+        if options.zenzaiMode.enabled, let model = self.getModel(modelURL: options.zenzaiMode.weightURL) {
+            let (zenzaiResult, nodes, cache) = self.converter.all_zenzai(
+                inputData,
+                zenz: model,
+                zenzaiCache: self.currentSessionState.zenzaiCacheMode == options.zenzaiMode
+                    ? self.currentSessionState.zenzaiCache : nil,
+                inferenceLimit: options.zenzaiMode.inferenceLimit,
+                requestRichCandidates: options.zenzaiMode.requestRichCandidates,
+                personalizationMode: self.getZenzaiPersonalization(mode: options.zenzaiMode.personalizationMode),
+                versionDependentConfig: options.zenzaiMode.versionDependentMode,
+                dicdataStoreState: self.dicdataStoreState
+            )
+            self.updateCurrentSessionState {
+                $0.previousInputData = inputData
+                $0.zenzaiCache = cache
+                $0.zenzaiCacheMode = options.zenzaiMode
+            }
+            let primary = self.processResult(
+                inputData: inputData,
+                result: (zenzaiResult, nodes),
+                options: options,
+                includeWordCandidates: false,
+                updateSessionState: true
+            )
+            let supplement = self.buildNormalNBestSupplement(
+                for: inputData,
+                reusing: nodes,
+                options: options,
+                needTypoCorrection: needTypoCorrection
+            )
+            return HybridConversionResult(primary: primary, normalNBestSupplement: supplement)
+        }
+
+        var fallbackOptions = options
+        fallbackOptions.zenzaiMode = .off
+        guard let result = self.convertToLattice(
+            inputData,
+            N_best: fallbackOptions.N_best,
+            zenzaiMode: .off,
+            needTypoCorrection: needTypoCorrection
+        ) else {
+            let empty = ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
+            return HybridConversionResult(primary: empty, normalNBestSupplement: nil)
+        }
+
+        let primary = self.processResult(inputData: inputData, result: result, options: fallbackOptions)
+        return HybridConversionResult(primary: primary, normalNBestSupplement: nil)
     }
 
     private func isClassicTypoCorrectionEnabled(_ options: ConvertRequestOptions) -> Bool {
