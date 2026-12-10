@@ -126,6 +126,44 @@ struct ZenzCandidateEvaluator {
         )
     }
 
+    struct EvaluationBatchPlan: Equatable, Sendable {
+        var evaluationTokens: [llama_token]
+        var startOffset: Int
+    }
+
+    /// Builds the minimal token sequence to pass to `llama_decode` for candidate evaluation.
+    ///
+    /// The evaluation loop inspects `tokens[startOffset + 1 ..< tokens.count]` using logits at
+    /// positions `startOffset ..< tokens.count - 1`. The final target token `tokens.last` is
+    /// never read for logits and never reused in KV cache on subsequent keystrokes or retries,
+    /// so omitting it skips 1 full Transformer token decode and 1 `lm_head` projection with
+    /// mathematically identical logits.
+    ///
+    /// Returns `nil` when `promptTokens` is empty or there are no remaining target tokens
+    /// (`startOffset + 1 >= tokens.count`).
+    static func makeEvaluationBatchPlan(
+        promptTokens: [llama_token],
+        candidateTokens: [llama_token],
+        addressedTokenCount: Int
+    ) -> EvaluationBatchPlan? {
+        guard !promptTokens.isEmpty else {
+            return nil
+        }
+        let totalCount = promptTokens.count + candidateTokens.count
+        let startOffset = promptTokens.count - 1 + max(0, addressedTokenCount)
+        guard startOffset + 1 < totalCount else {
+            return nil
+        }
+        var evaluationTokens: [llama_token] = []
+        evaluationTokens.reserveCapacity(totalCount - 1)
+        evaluationTokens.append(contentsOf: promptTokens)
+        evaluationTokens.append(contentsOf: candidateTokens.dropLast())
+        return EvaluationBatchPlan(
+            evaluationTokens: evaluationTokens,
+            startOffset: startOffset
+        )
+    }
+
     static func evaluate(
         context: ZenzContext,
         input: String,
@@ -170,8 +208,18 @@ struct ZenzCandidateEvaluator {
         }
 
         let tokens = promptTokens + candidateTokens
-        let startOffset = promptTokens.count - 1 + addressedTokens.count
-        guard let logits = context.evaluationLogits(tokens: tokens, startOffset: startOffset) else {
+        guard let batchPlan = Self.makeEvaluationBatchPlan(
+            promptTokens: promptTokens,
+            candidateTokens: candidateTokens,
+            addressedTokenCount: addressedTokens.count
+        ) else {
+            return promptTokens.isEmpty ? .error : .pass(score: 0, alternativeConstraints: [])
+        }
+        let startOffset = batchPlan.startOffset
+        guard let logits = context.evaluationLogits(
+            tokens: batchPlan.evaluationTokens,
+            startOffset: startOffset
+        ) else {
             debug("logits unavailable")
             return .error
         }

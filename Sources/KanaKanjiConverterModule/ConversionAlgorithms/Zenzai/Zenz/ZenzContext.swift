@@ -25,6 +25,7 @@ final class ZenzContext {
     private var model: OpaquePointer
     private var context: OpaquePointer
     private var vocab: OpaquePointer
+    private var batch: llama_batch
     private var prevInputBySeq: [llama_seq_id: [llama_token]] = [:]
     private var prevPromptBySeq: [llama_seq_id: [llama_token]] = [:]
 
@@ -36,9 +37,11 @@ final class ZenzContext {
         self.model = model
         self.context = context
         self.vocab = vocab
+        self.batch = llama_batch_init(512, 0, 1)
     }
 
     deinit {
+        llama_batch_free(batch)
         llama_free(context)
         llama_model_free(model)
         llama_backend_free()
@@ -110,6 +113,17 @@ final class ZenzContext {
     }
 
     private func getLogits(tokens: [llama_token], logits_start_index: Int = 0, seqId: llama_seq_id = 0) -> UnsafeMutablePointer<Float>? {
+        let n_ctx = Int(llama_n_ctx(context))
+        let maxTokens = min(Int(n_len), n_ctx)
+        guard !tokens.isEmpty,
+              tokens.count <= maxTokens,
+              logits_start_index >= 0,
+              logits_start_index < tokens.count
+        else {
+            debug("error: invalid getLogits bounds tokens=\(tokens.count) logits_start_index=\(logits_start_index) maxTokens=\(maxTokens)")
+            return nil
+        }
+
         let currentPrevInput = self.prevInputBySeq[seqId] ?? []
         var effectivePrevInput = currentPrevInput
 
@@ -137,28 +151,27 @@ final class ZenzContext {
         // Manage KV cache: remove entries that differ from previous input
         let prefixCacheCount: Int
         do {
+            #if DEBUG
             let pos_max = llama_kv_cache_seq_pos_max(self.context, seqId)
             debug("pos max:", pos_max, "prevInput count:", effectivePrevInput.count, "tokens count:", tokens.count)
+            #endif
             let commonTokens = effectivePrevInput.commonPrefix(with: tokens)
             // Remove KV cache from position commonTokens.count onwards to recompute divergent part
             // removed range: [llama_pos(commonTokens.count), inf)
             prefixCacheCount = min(commonTokens.count, logits_start_index)
             llama_kv_cache_seq_rm(context, seqId, llama_pos(prefixCacheCount), -1)
+            #if DEBUG
             debug("new pos max:", llama_kv_cache_seq_pos_max(self.context, seqId), "commonTokens:", commonTokens.count)
+            #endif
         }
-        var batch = llama_batch_init(512, 0, 1)
-        defer { llama_batch_free(batch) }
-        let n_ctx = llama_n_ctx(context)
-        let n_kv_req = tokens.count + (Int(n_len) - tokens.count)
-        if n_kv_req > n_ctx {
-            debug("error: n_kv_req > n_ctx, the required KV cache size is not big enough")
-        }
+        self.batch.n_tokens = 0
         for i in tokens.indices.dropFirst(prefixCacheCount) {
-            llama_batch_add(&batch, tokens[i], Int32(i), [seqId], logits: logits_start_index <= i)
+            Self.llama_batch_add(&self.batch, tokens[i], Int32(i), seqId, logits: logits_start_index <= i)
         }
         // 評価
-        if llama_decode(context, batch) != 0 {
+        if llama_decode(context, self.batch) != 0 {
             debug("llama_decode() failed")
+            self.prevInputBySeq[seqId] = Array(effectivePrevInput.prefix(prefixCacheCount))
             return nil
         }
         // update cached input for next call (for KV cache management)
@@ -208,14 +221,13 @@ final class ZenzContext {
         return String(data: data, encoding: .utf8) ?? ""
     }
 
-    private func llama_batch_add(_ batch: inout llama_batch, _ id: llama_token, _ pos: llama_pos, _ seq_ids: [llama_seq_id], logits: Bool) {
-        batch.token   [Int(batch.n_tokens)] = id
-        batch.pos     [Int(batch.n_tokens)] = pos
-        batch.n_seq_id[Int(batch.n_tokens)] = Int32(seq_ids.count)
-        for i in 0..<seq_ids.count {
-            batch.seq_id[Int(batch.n_tokens)]![Int(i)] = seq_ids[i]
-        }
-        batch.logits  [Int(batch.n_tokens)] = logits ? 1 : 0
+    private static func llama_batch_add(_ batch: inout llama_batch, _ id: llama_token, _ pos: llama_pos, _ seq_id: llama_seq_id, logits: Bool) {
+        let index = Int(batch.n_tokens)
+        batch.token   [index] = id
+        batch.pos     [index] = pos
+        batch.n_seq_id[index] = 1
+        batch.seq_id  [index]![0] = seq_id
+        batch.logits  [index] = logits ? 1 : 0
         batch.n_tokens += 1
     }
 

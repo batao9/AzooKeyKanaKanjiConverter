@@ -277,4 +277,61 @@ final class ZenzHybridSupplementTests: XCTestCase {
         XCTAssertNil(missingResult.normalNBestSupplement)
         XCTAssertEqual(missingResult.primary.mainResults.map(\.text), expected.mainResults.map(\.text))
     }
+
+    func testMakeEvaluationBatchPlanDropsUnusedFinalTokenAndGuardsBoundaries() throws {
+        // Multi-token candidate without addressed prefix:
+        // prompt=[1, 2, 3], candidate=[10, 20, 30] -> decode [1, 2, 3, 10, 20], logits from pos 2 (3 rows for targets 10, 20, 30).
+        let multi = try XCTUnwrap(ZenzCandidateEvaluator.makeEvaluationBatchPlan(
+            promptTokens: [1, 2, 3],
+            candidateTokens: [10, 20, 30],
+            addressedTokenCount: 0
+        ))
+        XCTAssertEqual(multi.evaluationTokens, [1, 2, 3, 10, 20])
+        XCTAssertEqual(multi.startOffset, 2)
+        XCTAssertEqual(multi.evaluationTokens.count - multi.startOffset, 3)
+
+        // Single-token candidate:
+        // prompt=[1, 2, 3], candidate=[10] -> decode only prompt [1, 2, 3], logits at pos 2 (1 row for target 10).
+        let single = try XCTUnwrap(ZenzCandidateEvaluator.makeEvaluationBatchPlan(
+            promptTokens: [1, 2, 3],
+            candidateTokens: [10],
+            addressedTokenCount: 0
+        ))
+        XCTAssertEqual(single.evaluationTokens, [1, 2, 3])
+        XCTAssertEqual(single.startOffset, 2)
+        XCTAssertEqual(single.evaluationTokens.count - single.startOffset, 1)
+
+        // With addressed prefix skipping 1 token:
+        // prompt=[1, 2, 3], candidate=[10, 20, 30], addressed=1 -> startOffset=3, 2 logit rows (pos 3 & 4 for targets 20 & 30).
+        let addressed = try XCTUnwrap(ZenzCandidateEvaluator.makeEvaluationBatchPlan(
+            promptTokens: [1, 2, 3],
+            candidateTokens: [10, 20, 30],
+            addressedTokenCount: 1
+        ))
+        XCTAssertEqual(addressed.evaluationTokens, [1, 2, 3, 10, 20])
+        XCTAssertEqual(addressed.startOffset, 3)
+        XCTAssertEqual(addressed.evaluationTokens.count - addressed.startOffset, 2)
+
+        // Boundary guards: empty prompt, empty candidate, addressed == candidate, addressed > candidate (BPE divergence).
+        XCTAssertNil(ZenzCandidateEvaluator.makeEvaluationBatchPlan(
+            promptTokens: [],
+            candidateTokens: [10],
+            addressedTokenCount: 0
+        ))
+        XCTAssertNil(ZenzCandidateEvaluator.makeEvaluationBatchPlan(
+            promptTokens: [1, 2, 3],
+            candidateTokens: [],
+            addressedTokenCount: 0
+        ))
+        XCTAssertNil(ZenzCandidateEvaluator.makeEvaluationBatchPlan(
+            promptTokens: [1, 2, 3],
+            candidateTokens: [10, 20],
+            addressedTokenCount: 2
+        ))
+        XCTAssertNil(ZenzCandidateEvaluator.makeEvaluationBatchPlan(
+            promptTokens: [1, 2, 3],
+            candidateTokens: [10, 20],
+            addressedTokenCount: 3
+        ))
+    }
 }
